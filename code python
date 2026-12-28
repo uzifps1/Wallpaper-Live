@@ -1,0 +1,1312 @@
+"""
+Wallpaper Vivo - wallpapers animados na área de trabalho do Windows 10/11.
+
+Como usar:  python wallpaper_vivo.py
+Na primeira vez, se faltar a biblioteca PySide6, o programa instala sozinho.
+"""
+
+import ctypes
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import traceback
+from ctypes import wintypes
+from dataclasses import dataclass
+from pathlib import Path
+
+EH_WINDOWS = sys.platform == "win32"
+
+
+ARQUIVO_ERRO = Path(tempfile.gettempdir()) / "WallpaperVivo_erro.txt"
+_ja_avisou = False
+
+
+def mostrar_erro(tipo, valor, rastro):
+    """Sem console, um erro passaria em branco: grava em arquivo e avisa."""
+    global _ja_avisou
+    texto = "".join(traceback.format_exception(tipo, valor, rastro))
+    try:
+        with open(ARQUIVO_ERRO, "a", encoding="utf-8") as arquivo:
+            arquivo.write(texto + "\n")
+    except OSError:
+        pass
+    if sys.stderr:
+        sys.stderr.write(texto)
+    if EH_WINDOWS and not _ja_avisou:
+        _ja_avisou = True
+        ctypes.windll.user32.MessageBoxW(
+            None, f"O Wallpaper Vivo encontrou um erro:\n\n{texto[-900:]}\n"
+                  f"Detalhes salvos em:\n{ARQUIVO_ERRO}", "Wallpaper Vivo", 0x10)
+
+
+sys.excepthook = mostrar_erro
+
+
+def garantir_pyside():
+    """Instala o PySide6 na primeira execução, se ele ainda não existir."""
+    try:
+        import PySide6.QtMultimediaWidgets  # noqa: F401
+        return
+    except ModuleNotFoundError:
+        if getattr(sys, "frozen", False):
+            raise
+        print("Preparando a primeira execução.")
+        print("Instalando o PySide6, isso pode levar alguns minutos...")
+    comando = [sys.executable, "-m", "pip", "install", "PySide6"]
+    if subprocess.call(comando) != 0:
+        print("\nNão consegui instalar. Abra o terminal e rode este comando:")
+        print(f'"{sys.executable}" -m pip install PySide6')
+        sys.exit(1)
+
+
+garantir_pyside()
+
+from PySide6.QtCore import (  # noqa: E402
+    QEvent, QObject, QPoint, QRect, QRectF, QSize, QStandardPaths, Qt, QTimer,
+    QUrl, Signal,
+)
+from PySide6.QtGui import (  # noqa: E402
+    QColor, QIcon, QImage, QLinearGradient, QPainter,
+    QPainterPath, QPen, QPixmap,
+)
+from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink  # noqa: E402
+from PySide6.QtMultimediaWidgets import QVideoWidget  # noqa: E402
+from PySide6.QtNetwork import QLocalServer, QLocalSocket  # noqa: E402
+from PySide6.QtWidgets import (  # noqa: E402
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog, QFrame,
+    QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMainWindow, QMenu,
+    QPushButton, QSizePolicy, QSlider, QStackedWidget, QStyle,
+    QStyledItemDelegate, QSystemTrayIcon, QVBoxLayout, QWidget,
+)
+
+NOME = "Wallpaper Vivo"
+ID_APP = "WallpaperVivo"
+EXTENSOES = {".mp4", ".webm", ".mkv", ".mov", ".avi", ".wmv", ".m4v", ".gif"}
+
+FUNDO, PAINEL, LINHA = "#0d0e13", "#15171f", "#262a37"
+TEXTO, APAGADO = "#eceef5", "#9097ab"
+ROXO, AZUL = "#8b5cf6", "#3b82f6"
+
+
+def pasta_dados() -> Path:
+    base = os.environ.get("APPDATA") if EH_WINDOWS else None
+    if not base:
+        base = QStandardPaths.writableLocation(QStandardPaths.GenericDataLocation)
+    pasta = Path(base) / ID_APP
+    (pasta / "miniaturas").mkdir(parents=True, exist_ok=True)
+    return pasta
+
+
+def pasta_programa() -> Path:
+    return Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+
+
+# ---------------------------------------------------------------------------
+# Conversa com o Windows
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Monitor:
+    id: str
+    x: int
+    y: int
+    w: int
+    h: int
+    principal: bool
+    util: tuple  # área sem a barra de tarefas: (esq, topo, dir, base)
+
+
+if EH_WINDOWS:
+    import winreg
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    dwmapi = ctypes.WinDLL("dwmapi")
+
+    class MONITORINFOEXW(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                    ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD),
+                    ("szDevice", wintypes.WCHAR * 32)]
+
+    ENUM_JANELAS = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    ENUM_MONITORES = ctypes.WINFUNCTYPE(
+        wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC,
+        ctypes.POINTER(wintypes.RECT), wintypes.LPARAM)
+
+    def _api(nome, retorno, *argumentos):
+        funcao = getattr(user32, nome)
+        funcao.restype, funcao.argtypes = retorno, argumentos
+        return funcao
+
+    H, B, I, U = wintypes.HWND, wintypes.BOOL, ctypes.c_int, wintypes.UINT
+    LONG_PTR = ctypes.c_ssize_t
+    FindWindowW = _api("FindWindowW", H, wintypes.LPCWSTR, wintypes.LPCWSTR)
+    FindWindowExW = _api("FindWindowExW", H, H, H, wintypes.LPCWSTR, wintypes.LPCWSTR)
+    SendMessageTimeoutW = _api("SendMessageTimeoutW", wintypes.LPARAM, H, U,
+                               wintypes.WPARAM, wintypes.LPARAM, U, U,
+                               ctypes.c_void_p)
+    EnumWindows = _api("EnumWindows", B, ENUM_JANELAS, wintypes.LPARAM)
+    EnumDisplayMonitors = _api("EnumDisplayMonitors", B, wintypes.HDC,
+                               ctypes.c_void_p, ENUM_MONITORES, wintypes.LPARAM)
+    GetMonitorInfoW = _api("GetMonitorInfoW", B, wintypes.HMONITOR,
+                           ctypes.POINTER(MONITORINFOEXW))
+    SetParent = _api("SetParent", H, H, H)
+    IsWindow = _api("IsWindow", B, H)
+    IsWindowVisible = _api("IsWindowVisible", B, H)
+    IsIconic = _api("IsIconic", B, H)
+    GetWindowRect = _api("GetWindowRect", B, H, ctypes.POINTER(wintypes.RECT))
+    GetClassNameW = _api("GetClassNameW", I, H, wintypes.LPWSTR, I)
+    GetWindowThreadProcessId = _api("GetWindowThreadProcessId", wintypes.DWORD, H,
+                                    ctypes.POINTER(wintypes.DWORD))
+    GetWindowLongPtrW = _api("GetWindowLongPtrW", LONG_PTR, H, I)
+    SetWindowLongPtrW = _api("SetWindowLongPtrW", LONG_PTR, H, I, LONG_PTR)
+    SetWindowPos = _api("SetWindowPos", B, H, H, I, I, I, I, U)
+    ScreenToClient = _api("ScreenToClient", B, H, ctypes.POINTER(wintypes.POINT))
+    SetLayeredWindowAttributes = _api("SetLayeredWindowAttributes", B, H,
+                                      wintypes.DWORD, wintypes.BYTE, wintypes.DWORD)
+    SystemParametersInfoW = _api("SystemParametersInfoW", B, U, U, ctypes.c_void_p, U)
+
+    dwmapi.DwmGetWindowAttribute.argtypes = [H, wintypes.DWORD, ctypes.c_void_p,
+                                             wintypes.DWORD]
+    dwmapi.DwmSetWindowAttribute.argtypes = [H, wintypes.DWORD, ctypes.c_void_p,
+                                             wintypes.DWORD]
+
+    GWL_STYLE, GWL_EXSTYLE = -16, -20
+    WS_CHILD, WS_POPUP = 0x40000000, 0x80000000
+    WS_EX_LAYERED, WS_EX_TRANSPARENT = 0x00080000, 0x00000020
+    WS_EX_TOOLWINDOW, WS_EX_NOREDIRECTIONBITMAP = 0x00000080, 0x00200000
+    SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE = 0x1, 0x2, 0x10
+    CLASSES_DO_SISTEMA = {"Progman", "WorkerW", "Shell_TrayWnd",
+                          "Shell_SecondaryTrayWnd", "Windows.UI.Core.CoreWindow"}
+    CHAVE_INICIO = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+    def listar_monitores():
+        achados = []
+
+        def cada(handle, _hdc, _ret, _dado):
+            info = MONITORINFOEXW()
+            info.cbSize = ctypes.sizeof(info)
+            if GetMonitorInfoW(handle, ctypes.byref(info)):
+                m, u = info.rcMonitor, info.rcWork
+                achados.append(Monitor(
+                    info.szDevice, m.left, m.top, m.right - m.left,
+                    m.bottom - m.top, bool(info.dwFlags & 1),
+                    (u.left, u.top, u.right, u.bottom)))
+            return True
+
+        EnumDisplayMonitors(None, None, ENUM_MONITORES(cada), 0)
+        return sorted(achados, key=lambda m: (not m.principal, m.x, m.y))
+
+    def achar_camada_fundo():
+        """Devolve (janela_pai, janela_dos_icones ou None).
+
+        O Windows desenha os ícones numa janela chamada SHELLDLL_DefView. A
+        mensagem 0x052C pede ao Explorer para abrir uma camada atrás dela.
+        Até o Windows 11 23H2 essa camada é uma janela WorkerW separada; do
+        24H2 em diante tudo fica dentro da própria Progman.
+        """
+        progman = FindWindowW("Progman", None)
+        if not progman:
+            return None
+        SendMessageTimeoutW(progman, 0x052C, 0xD, 0x1, 0, 1000, None)
+
+        icones = FindWindowExW(progman, None, "SHELLDLL_DefView", None)
+        if icones and GetWindowLongPtrW(progman, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP:
+            return progman, icones
+
+        achado = []
+
+        def cada(janela, _dado):
+            if FindWindowExW(janela, None, "SHELLDLL_DefView", None):
+                camada = FindWindowExW(None, janela, "WorkerW", None)
+                if camada:
+                    achado.append(camada)
+                    return False
+            return True
+
+        EnumWindows(ENUM_JANELAS(cada), 0)
+        return (achado[0], None) if achado else None
+
+    def prender_na_area_de_trabalho(hwnd, camada):
+        pai, icones = camada
+        estilo = GetWindowLongPtrW(hwnd, GWL_STYLE)
+        SetWindowLongPtrW(hwnd, GWL_STYLE, (estilo & ~WS_POPUP) | WS_CHILD)
+        if icones:
+            extra = GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, extra | WS_EX_LAYERED)
+            SetLayeredWindowAttributes(hwnd, 0, 255, 2)
+        ctypes.set_last_error(0)
+        return bool(SetParent(hwnd, pai)) or ctypes.get_last_error() == 0
+
+    def posicionar(hwnd, camada, monitor):
+        pai, icones = camada
+        ponto = wintypes.POINT(monitor.x, monitor.y)
+        ScreenToClient(pai, ctypes.byref(ponto))
+        # HWND_TOP (0) no modo clássico; logo atrás dos ícones no 24H2.
+        SetWindowPos(hwnd, icones or 0, ponto.x, ponto.y, monitor.w, monitor.h,
+                     SWP_NOACTIVATE)
+        if icones:
+            estatico = FindWindowExW(pai, None, "WorkerW", None)
+            if estatico:
+                SetWindowPos(estatico, 1, 0, 0, 0, 0,
+                             SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE)
+
+    def janela_existe(hwnd):
+        return bool(IsWindow(hwnd))
+
+    def monitores_cobertos(monitores):
+        """Ids dos monitores tapados por um jogo ou janela maximizada."""
+        cobertos, meu_pid = set(), os.getpid()
+
+        def cada(janela, _dado):
+            if not IsWindowVisible(janela) or IsIconic(janela):
+                return True
+            ret = wintypes.RECT()
+            GetWindowRect(janela, ctypes.byref(ret))
+            tapados = [m.id for m in monitores if m.id not in cobertos
+                       and ret.left <= m.util[0] + 2 and ret.top <= m.util[1] + 2
+                       and ret.right >= m.util[2] - 2 and ret.bottom >= m.util[3] - 2]
+            if not tapados:
+                return True
+            # Overlays invisíveis (gravadores, placa de vídeo) não contam.
+            if GetWindowLongPtrW(janela, GWL_EXSTYLE) & (WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW):
+                return True
+            oculta = wintypes.DWORD()
+            dwmapi.DwmGetWindowAttribute(janela, 14, ctypes.byref(oculta), 4)
+            if oculta.value:
+                return True
+            nome = ctypes.create_unicode_buffer(128)
+            GetClassNameW(janela, nome, 128)
+            pid = wintypes.DWORD()
+            GetWindowThreadProcessId(janela, ctypes.byref(pid))
+            if nome.value not in CLASSES_DO_SISTEMA and pid.value != meu_pid:
+                cobertos.update(tapados)
+            return True
+
+        EnumWindows(ENUM_JANELAS(cada), 0)
+        return cobertos
+
+    def restaurar_wallpaper_original():
+        SystemParametersInfoW(0x0014, 0, None, 0x01)
+
+    def barra_titulo_escura(hwnd):
+        ligado = ctypes.c_int(1)
+        for atributo in (20, 19):  # 19 = versões antigas do Windows 10
+            if dwmapi.DwmSetWindowAttribute(hwnd, atributo, ctypes.byref(ligado), 4) == 0:
+                break
+
+    def comando_inicio():
+        if getattr(sys, "frozen", False):
+            return f'"{sys.executable}" --oculto'
+        sem_console = Path(sys.executable).with_name("pythonw.exe")
+        python = sem_console if sem_console.exists() else sys.executable
+        return f'"{python}" "{Path(__file__).resolve()}" --oculto'
+
+    def inicio_automatico():
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, CHAVE_INICIO) as chave:
+                winreg.QueryValueEx(chave, ID_APP)
+            return True
+        except OSError:
+            return False
+
+    def definir_inicio_automatico(ligar):
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, CHAVE_INICIO) as chave:
+            if ligar:
+                winreg.SetValueEx(chave, ID_APP, 0, winreg.REG_SZ, comando_inicio())
+            else:
+                try:
+                    winreg.DeleteValue(chave, ID_APP)
+                except FileNotFoundError:
+                    pass
+
+else:  # Fora do Windows só existe um modo de teste, com janelas comuns.
+    def listar_monitores():
+        lista = []
+        for tela in QApplication.screens():
+            g, u = tela.geometry(), tela.availableGeometry()
+            lista.append(Monitor(tela.name(), g.x(), g.y(), g.width(), g.height(),
+                                 tela == QApplication.primaryScreen(),
+                                 (u.left(), u.top(), u.right() + 1, u.bottom() + 1)))
+        return lista
+
+    def achar_camada_fundo():
+        return 0, None
+
+    def prender_na_area_de_trabalho(_hwnd, _camada):
+        return True
+
+    def posicionar(_hwnd, _camada, _monitor):
+        pass
+
+    def janela_existe(_hwnd):
+        return True
+
+    def monitores_cobertos(_monitores):
+        return set()
+
+    def restaurar_wallpaper_original():
+        pass
+
+    def barra_titulo_escura(_hwnd):
+        pass
+
+    def inicio_automatico():
+        return False
+
+    def definir_inicio_automatico(_ligar):
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Configurações
+# ---------------------------------------------------------------------------
+
+class Config:
+    PADRAO = {"biblioteca": [], "telas": {}, "volume": 0, "ajuste": "preencher",
+              "pausar_coberto": True,
+              "avisou_bandeja": False, "exemplo_adicionado": False}
+
+    def __init__(self):
+        self.arquivo = pasta_dados() / "config.json"
+        self.d = json.loads(json.dumps(self.PADRAO))
+        try:
+            lido = json.loads(self.arquivo.read_text("utf-8"))
+            for chave, padrao in self.PADRAO.items():
+                if isinstance(lido.get(chave), type(padrao)):
+                    self.d[chave] = lido[chave]
+        except (OSError, ValueError, AttributeError):
+            pass
+
+    def __getitem__(self, chave):
+        return self.d[chave]
+
+    def __setitem__(self, chave, valor):
+        self.d[chave] = valor
+        self.salvar()
+
+    def salvar(self):
+        temporario = self.arquivo.with_suffix(".tmp")
+        try:
+            temporario.write_text(json.dumps(self.d, ensure_ascii=False, indent=2), "utf-8")
+            os.replace(temporario, self.arquivo)
+        except OSError as erro:
+            print("Não consegui salvar as configurações:", erro)
+
+
+# ---------------------------------------------------------------------------
+# Wallpaper em si
+# ---------------------------------------------------------------------------
+
+MODOS = {"preencher": Qt.KeepAspectRatioByExpanding,
+         "inteiro": Qt.KeepAspectRatio,
+         "esticar": Qt.IgnoreAspectRatio}
+
+
+class JanelaWallpaper(QWidget):
+    falhou = Signal(str, str)
+
+    def __init__(self, monitor, camada):
+        super().__init__(None, Qt.Tool | Qt.FramelessWindowHint
+                         | Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WA_NativeWindow)
+        self.setStyleSheet("background: black;")
+        self.setWindowTitle(NOME)
+        self.monitor, self.caminho, self.audio = monitor, None, None
+
+        self.video = QVideoWidget(self)
+        self.player = QMediaPlayer(self)
+        self.player.setVideoOutput(self.video)
+        self.player.setLoops(QMediaPlayer.Loops.Infinite)
+        self.player.errorOccurred.connect(
+            lambda _erro, texto: self.falhou.emit(self.caminho or "", texto))
+
+        if not EH_WINDOWS:
+            self.setGeometry(monitor.x, monitor.y, monitor.w, monitor.h)
+        self.hwnd = int(self.winId())
+        self.presa = prender_na_area_de_trabalho(self.hwnd, camada)
+        if self.presa:
+            self.show()
+            posicionar(self.hwnd, camada, monitor)
+
+    def resizeEvent(self, _evento):
+        self.video.setGeometry(self.rect())
+
+    def tocar(self, caminho):
+        if caminho != self.caminho:
+            self.caminho = caminho
+            self.player.setSource(QUrl.fromLocalFile(caminho))
+
+    def pausar(self, sim):
+        estado = self.player.playbackState()
+        if sim and estado == QMediaPlayer.PlaybackState.PlayingState:
+            self.player.pause()
+        elif not sim and estado != QMediaPlayer.PlaybackState.PlayingState:
+            if self.player.error() == QMediaPlayer.Error.NoError:
+                self.player.play()
+
+    def volume(self, porcento):
+        if porcento <= 0:
+            if self.audio:
+                self.audio.setMuted(True)
+            return
+        if not self.audio:
+            self.audio = QAudioOutput(self)
+            self.player.setAudioOutput(self.audio)
+        self.audio.setMuted(False)
+        self.audio.setVolume(porcento / 100)
+
+    def encerrar(self):
+        self.player.stop()
+        self.hide()
+        self.deleteLater()
+
+
+class Motor(QObject):
+    """Mantém uma janela de vídeo por monitor e cuida das pausas."""
+
+    mudou = Signal()
+    aviso = Signal(str)
+
+    def __init__(self, config):
+        super().__init__()
+        self.config = config
+        self.monitores = listar_monitores()
+        self.janelas = {}
+        self.pausado = False
+        self.tentativas = 0
+        self.relogio = QTimer(self, interval=1000)
+        self.relogio.timeout.connect(self._vigiar)
+        self.relogio.start()
+
+    def aplicar(self, caminho, id_monitor=None):
+        for monitor in self.monitores:
+            if id_monitor in (None, monitor.id):
+                self.config["telas"][monitor.id] = caminho
+        self.config.salvar()
+        self.pausado = False
+        self.atualizar()
+
+    def parar(self, id_monitor=None):
+        if id_monitor is None:
+            self.config["telas"].clear()
+        else:
+            self.config["telas"].pop(id_monitor, None)
+        self.config.salvar()
+        self.atualizar()
+
+    def alternar_pausa(self):
+        self.pausado = not self.pausado
+        self._ajustar_pausas()
+        self.mudou.emit()
+
+    def recriar(self):
+        for janela in self.janelas.values():
+            janela.encerrar()
+        self.janelas.clear()
+        self.atualizar()
+
+    def atualizar(self):
+        """Deixa as janelas iguais ao que está salvo na configuração."""
+        desejado = {m.id: self.config["telas"].get(m.id) for m in self.monitores}
+        removeu = False
+        for id_monitor in list(self.janelas):
+            caminho = desejado.get(id_monitor)
+            if not caminho or not os.path.isfile(caminho):
+                self.janelas.pop(id_monitor).encerrar()
+                removeu = True
+        camada = None
+        for monitor in self.monitores:
+            caminho = desejado[monitor.id]
+            if not caminho or not os.path.isfile(caminho):
+                continue
+            if monitor.id not in self.janelas:
+                camada = camada or achar_camada_fundo()
+                janela = None
+                if camada:
+                    janela = JanelaWallpaper(monitor, camada)
+                    if not janela.presa:
+                        janela.encerrar()
+                        janela = None
+                if janela is None:
+                    self.tentativas += 1
+                    if self.tentativas == 10:
+                        self.aviso.emit("O Windows não liberou o fundo da área de trabalho. "
+                                        "Reinicie o Explorer e tente de novo.")
+                    continue
+                self.tentativas = 0
+                janela.falhou.connect(self._falhou)
+                self.janelas[monitor.id] = janela
+            self.janelas[monitor.id].tocar(caminho)
+        self.definir_ajuste()
+        self.definir_volume()
+        self._ajustar_pausas()
+        if removeu and not self.janelas:
+            QTimer.singleShot(200, restaurar_wallpaper_original)
+        self.mudou.emit()
+
+    def definir_ajuste(self):
+        modo = MODOS.get(self.config["ajuste"], Qt.KeepAspectRatioByExpanding)
+        for janela in self.janelas.values():
+            janela.video.setAspectRatioMode(modo)
+
+    def definir_volume(self):
+        # Som em uma tela só, senão o mesmo vídeo toca com eco.
+        for i, janela in enumerate(self.janelas.values()):
+            janela.volume(self.config["volume"] if i == 0 else 0)
+
+    def _ajustar_pausas(self):
+        cobertos = set()
+        if self.janelas and self.config["pausar_coberto"]:
+            cobertos = monitores_cobertos(self.monitores)
+        for id_monitor, janela in self.janelas.items():
+            janela.pausar(self.pausado or id_monitor in cobertos)
+
+    def _vigiar(self):
+        atuais = listar_monitores()
+        if atuais and atuais != self.monitores:  # monitor ligado, resolução nova...
+            self.monitores = atuais
+            self.recriar()
+            return
+        # Se o Explorer reiniciar, as janelas morrem junto: recria.
+        mortas = [i for i, j in self.janelas.items() if not janela_existe(j.hwnd)]
+        for id_monitor in mortas:
+            self.janelas.pop(id_monitor).encerrar()
+        faltando = any(m.id not in self.janelas
+                       and os.path.isfile(self.config["telas"].get(m.id) or "")
+                       for m in self.monitores)
+        if mortas or faltando:
+            self.atualizar()
+        else:
+            self._ajustar_pausas()
+
+    def _falhou(self, caminho, texto):
+        print("Erro no vídeo:", caminho, texto)
+        self.aviso.emit(f"Não consegui tocar “{Path(caminho).name}”. "
+                        "O arquivo pode estar corrompido; tente outro ou converta para MP4.")
+
+    def encerrar(self):
+        self.relogio.stop()
+        tinha = bool(self.janelas)
+        for janela in self.janelas.values():
+            janela.player.stop()
+            janela.close()
+        self.janelas.clear()
+        if tinha:
+            restaurar_wallpaper_original()
+
+
+class Miniaturas(QObject):
+    """Tira uma foto de cada vídeo, um por vez, e guarda em disco."""
+
+    pronta = Signal(str)
+
+    def __init__(self):
+        super().__init__()
+        self.pasta = pasta_dados() / "miniaturas"
+        self.fila, self.atual, self.memoria = [], None, {}
+        self.sink = QVideoSink(self)
+        self.sink.videoFrameChanged.connect(self._quadro)
+        self.player = None
+        self.limite = QTimer(self, singleShot=True, interval=8000)
+        self.limite.timeout.connect(self._proxima)
+
+    def _arquivo(self, caminho):
+        try:
+            data = os.path.getmtime(caminho)
+        except OSError:
+            data = 0
+        chave = hashlib.md5(f"{caminho}|{data}".encode("utf-8")).hexdigest()
+        return self.pasta / f"{chave}.jpg"
+
+    def pegar(self, caminho):
+        if caminho in self.memoria:
+            return self.memoria[caminho]
+        self.memoria[caminho] = None
+        if os.path.isfile(caminho):
+            imagem = QPixmap(str(self._arquivo(caminho)))
+            if not imagem.isNull():
+                self.memoria[caminho] = imagem
+                return imagem
+            self.fila.append(caminho)
+            if self.atual is None:
+                self.atual = ""
+                QTimer.singleShot(0, self._proxima)
+        return None
+
+    def _proxima(self):
+        self.limite.stop()
+        if self.player:
+            self.player.stop()
+            self.player.deleteLater()
+            self.player = None
+        self.atual = self.fila.pop(0) if self.fila else None
+        if self.atual is None:
+            return
+        self.player = QMediaPlayer(self)
+        self.player.setVideoOutput(self.sink)
+        self.player.errorOccurred.connect(lambda *_: QTimer.singleShot(0, self._proxima))
+        self.player.setSource(QUrl.fromLocalFile(self.atual))
+        self.player.play()
+        self.limite.start()
+
+    def _quadro(self, quadro):
+        # Espera meio segundo de vídeo: muitos começam com a tela preta.
+        if not self.atual or not self.player or not quadro.isValid():
+            return
+        duracao = self.player.duration()
+        if self.player.position() < min(500, duracao // 3 if duracao > 0 else 0):
+            return
+        imagem = quadro.toImage()
+        if imagem.isNull():
+            return
+        imagem = imagem.scaled(QSize(480, 270), Qt.KeepAspectRatioByExpanding,
+                               Qt.SmoothTransformation)
+        corte = QRect(0, 0, 480, 270)
+        corte.moveCenter(imagem.rect().center())
+        imagem = imagem.copy(corte).convertToFormat(QImage.Format_RGB32)
+        caminho, self.atual = self.atual, ""
+        imagem.save(str(self._arquivo(caminho)), "JPG", 88)
+        self.memoria[caminho] = QPixmap.fromImage(imagem)
+        self.pronta.emit(caminho)
+        QTimer.singleShot(0, self._proxima)
+
+
+# ---------------------------------------------------------------------------
+# Interface
+# ---------------------------------------------------------------------------
+
+def degrade(ret):
+    g = QLinearGradient(ret.topLeft(), ret.bottomRight())
+    g.setColorAt(0, QColor(ROXO))
+    g.setColorAt(1, QColor(AZUL))
+    return g
+
+
+def desenhar_imagem(pintor, imagem, ret, raio):
+    """Imagem cobrindo o retângulo, com cantos arredondados."""
+    caminho = QPainterPath()
+    caminho.addRoundedRect(ret, raio, raio)
+    pintor.save()
+    pintor.setClipPath(caminho)
+    pintor.fillRect(ret, QColor("#1c1f2a"))
+    if imagem and not imagem.isNull():
+        tamanho = imagem.size().scaled(ret.size().toSize(), Qt.KeepAspectRatioByExpanding)
+        alvo = QRectF(0, 0, tamanho.width(), tamanho.height())
+        alvo.moveCenter(ret.center())
+        pintor.drawPixmap(alvo, imagem, QRectF(imagem.rect()))
+    pintor.restore()
+
+
+def criar_icone():
+    icone = QIcon()
+    for lado in (16, 24, 32, 48, 64, 128, 256):
+        mapa = QPixmap(lado, lado)
+        mapa.fill(Qt.transparent)
+        p = QPainter(mapa)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.scale(lado / 64, lado / 64)
+        tela = QRectF(3, 8, 58, 40)
+        p.setPen(Qt.NoPen)
+        p.setBrush(degrade(tela))
+        p.drawRoundedRect(tela, 8, 8)
+        p.drawRoundedRect(QRectF(20, 53, 24, 5), 2.5, 2.5)
+        seta = QPainterPath()
+        seta.moveTo(26, 18)
+        seta.lineTo(42, 28)
+        seta.lineTo(26, 38)
+        seta.closeSubpath()
+        p.setBrush(Qt.white)
+        p.drawPath(seta)
+        p.end()
+        icone.addPixmap(mapa)
+    return icone
+
+
+class Chave(QCheckBox):
+    """Liga/desliga com o texto à esquerda."""
+
+    def __init__(self, texto):
+        super().__init__(texto)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setMinimumHeight(34)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+    def sizeHint(self):
+        return QSize(self.fontMetrics().horizontalAdvance(self.text()) + 60, 34)
+
+    def hitButton(self, ponto):
+        return self.rect().contains(ponto)
+
+    def paintEvent(self, _evento):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(QColor(TEXTO))
+        p.drawText(self.rect().adjusted(0, 0, -50, 0), Qt.AlignVCenter, self.text())
+        trilho = QRectF(self.width() - 41, self.height() / 2 - 11, 40, 22)
+        p.setPen(QPen(QColor(TEXTO), 1.5) if self.hasFocus() else Qt.NoPen)
+        p.setBrush(degrade(trilho) if self.isChecked() else QColor("#343949"))
+        p.drawRoundedRect(trilho, 11, 11)
+        p.setPen(Qt.NoPen)
+        p.setBrush(Qt.white if self.isChecked() else QColor("#b4bacb"))
+        x = trilho.right() - 19 if self.isChecked() else trilho.left() + 3
+        p.drawEllipse(QRectF(x, trilho.top() + 3, 16, 16))
+
+
+class Seletor(QComboBox):
+    """Combo com a setinha desenhada (o estilo escuro esconde a original)."""
+
+    def paintEvent(self, evento):
+        super().paintEvent(evento)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(QPen(QColor(APAGADO), 1.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        x, y = self.width() - 20, self.height() // 2 - 2
+        p.drawPolyline([QPoint(x - 4, y), QPoint(x, y + 4), QPoint(x + 4, y)])
+
+
+class MapaTelas(QWidget):
+    """Os monitores na disposição real; clicar escolhe onde aplicar."""
+
+    escolheu = Signal()
+
+    def __init__(self, motor, miniaturas):
+        super().__init__()
+        self.motor, self.miniaturas = motor, miniaturas
+        self.escolhido = None  # None = todas as telas
+        self.setFixedHeight(170)
+
+    def _retangulos(self):
+        monitores = self.motor.monitores
+        if not monitores:
+            return []
+        x0, y0 = min(m.x for m in monitores), min(m.y for m in monitores)
+        x1 = max(m.x + m.w for m in monitores)
+        y1 = max(m.y + m.h for m in monitores)
+        escala = min((self.width() - 8) / (x1 - x0), (self.height() - 8) / (y1 - y0))
+        dx = (self.width() - (x1 - x0) * escala) / 2
+        dy = (self.height() - (y1 - y0) * escala) / 2
+        return [(m, QRectF(dx + (m.x - x0) * escala, dy + (m.y - y0) * escala,
+                           m.w * escala, m.h * escala).adjusted(3, 3, -3, -3))
+                for m in monitores]
+
+    def mousePressEvent(self, evento):
+        if len(self.motor.monitores) < 2:
+            return
+        for monitor, ret in self._retangulos():
+            if ret.contains(evento.position()):
+                self.escolhido = None if self.escolhido == monitor.id else monitor.id
+                self.update()
+                self.escolheu.emit()
+                return
+
+    def paintEvent(self, _evento):
+        p = QPainter(self)
+        p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+        varios = len(self.motor.monitores) > 1
+        for i, (monitor, ret) in enumerate(self._retangulos(), 1):
+            caminho = self.motor.config["telas"].get(monitor.id)
+            if caminho and not os.path.isfile(caminho):
+                caminho = None
+            imagem = self.miniaturas.pegar(caminho) if caminho else None
+            desenhar_imagem(p, imagem, ret, 8)
+            ativo = varios and self.escolhido in (None, monitor.id)
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(QColor(ROXO if ativo else "#3a4053"), 2))
+            p.drawRoundedRect(ret, 8, 8)
+            if not caminho:
+                p.setPen(QColor(APAGADO))
+                p.drawText(ret, Qt.AlignCenter | Qt.TextWordWrap, "Sem wallpaper animado")
+            if varios:
+                selo = QRectF(ret.left() + 8, ret.top() + 8, 22, 22)
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(0, 0, 0, 190))
+                p.drawRoundedRect(selo, 6, 6)
+                p.setPen(Qt.white)
+                p.drawText(selo, Qt.AlignCenter, str(i))
+
+
+class DesenhoCartao(QStyledItemDelegate):
+    def __init__(self, janela):
+        super().__init__(janela)
+        self.janela = janela
+
+    def sizeHint(self, _opcao, _indice):
+        return self.janela.lista.gridSize()
+
+    def paint(self, p, opcao, indice):
+        caminho = indice.data(Qt.UserRole)
+        existe = os.path.isfile(caminho)
+        ret = QRectF(opcao.rect).adjusted(8, 8, -8, -8)
+        foto = QRectF(ret.left(), ret.top(), ret.width(), ret.width() * 9 / 16)
+        p.save()
+        p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+        desenhar_imagem(p, self.janela.miniaturas.pegar(caminho), foto, 10)
+        em_uso = caminho in self.janela.em_uso()
+        focado = opcao.state & QStyle.State_HasFocus
+        if em_uso or focado or opcao.state & QStyle.State_MouseOver:
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(degrade(foto), 3) if em_uso
+                     else QPen(QColor(TEXTO if focado else "#5b6379"), 2))
+            p.drawRoundedRect(foto, 10, 10)
+        if em_uso:
+            selo = QRectF(foto.left() + 10, foto.bottom() - 32, 62, 22)
+            p.setPen(Qt.NoPen)
+            p.setBrush(degrade(selo))
+            p.drawRoundedRect(selo, 11, 11)
+            p.setPen(Qt.white)
+            p.drawText(selo, Qt.AlignCenter, "Em uso")
+        texto = QRectF(ret.left() + 2, foto.bottom() + 6, ret.width() - 4, 22)
+        nome = Path(caminho).stem if existe else "Arquivo não encontrado"
+        p.setPen(QColor(TEXTO if existe else "#f0a35e"))
+        p.drawText(texto, Qt.AlignVCenter,
+                   opcao.fontMetrics.elidedText(nome, Qt.ElideRight, int(texto.width())))
+        p.restore()
+
+
+class Biblioteca(QListWidget):
+    def __init__(self):
+        super().__init__()
+        self.setViewMode(QListWidget.IconMode)
+        self.setResizeMode(QListWidget.Adjust)
+        self.setMovement(QListWidget.Static)
+        self.setUniformItemSizes(True)
+        self.setMouseTracking(True)
+        self.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.setDragDropMode(QAbstractItemView.NoDragDrop)
+
+    def resizeEvent(self, evento):
+        largura = self.viewport().width() - 2
+        colunas = max(1, largura // 230)
+        lado = largura // colunas
+        self.setGridSize(QSize(lado, int((lado - 16) * 9 / 16) + 46))
+        super().resizeEvent(evento)
+
+
+ESTILO = f"""
+QMainWindow, #raiz {{ background: {FUNDO}; }}
+QWidget {{ color: {TEXTO}; font-family: "Segoe UI"; font-size: 14px; }}
+#lateral {{ background: {PAINEL}; border-left: 1px solid {LINHA}; }}
+#lateral QLabel, #lateral QCheckBox {{ background: transparent; }}
+#titulo {{ font-size: 24px; font-weight: 600; }}
+#secao {{ font-size: 15px; font-weight: 600; }}
+#apagado {{ color: {APAGADO}; font-size: 13px; }}
+#aviso {{ background: #3a2a17; color: #ffd9ae; border-radius: 8px; padding: 10px 14px; }}
+QPushButton {{ background: #222633; border: 1px solid #333949; border-radius: 8px;
+    padding: 8px 16px; }}
+QPushButton:hover {{ background: #2b3040; }}
+QPushButton:focus {{ border-color: {TEXTO}; }}
+QPushButton:disabled {{ color: #5d6376; background: #191c25; border-color: {LINHA}; }}
+#principal {{ border: 1px solid transparent; font-weight: 600; color: white;
+    background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #7c3aed, stop:1 #2563eb); }}
+#principal:hover {{ background: #6d4df2; }}
+#principal:focus {{ border-color: white; }}
+QListWidget {{ background: transparent; border: none; outline: none; }}
+QComboBox {{ background: #222633; border: 1px solid #333949; border-radius: 8px;
+    padding: 7px 12px; }}
+QComboBox:focus {{ border-color: {TEXTO}; }}
+QComboBox::drop-down {{ border: none; width: 24px; }}
+QComboBox QAbstractItemView, QMenu {{ background: #1c1f2a; border: 1px solid #333949;
+    selection-background-color: #37306b; outline: none; }}
+QMenu {{ padding: 5px; }}
+QMenu::item {{ padding: 7px 22px; border-radius: 5px; }}
+QMenu::item:selected {{ background: #37306b; }}
+QSlider::groove:horizontal {{ height: 4px; background: #343949; border-radius: 2px; }}
+QSlider::sub-page:horizontal {{ background: {ROXO}; border-radius: 2px; }}
+QSlider::handle:horizontal {{ background: white; width: 16px; margin: -6px 0;
+    border-radius: 8px; }}
+QScrollBar:vertical {{ background: transparent; width: 10px; }}
+QScrollBar::handle:vertical {{ background: #333949; border-radius: 5px; min-height: 40px; }}
+QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}
+QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
+QToolTip {{ background: #1c1f2a; color: {TEXTO}; border: 1px solid #333949; padding: 5px; }}
+"""
+
+
+def rotulo(texto, nome="", quebra=False):
+    r = QLabel(texto)
+    r.setObjectName(nome)
+    r.setWordWrap(quebra)
+    return r
+
+
+class JanelaPrincipal(QMainWindow):
+    def __init__(self, config, icone):
+        super().__init__()
+        self.config = config
+        self.motor = Motor(config)
+        self.miniaturas = Miniaturas()
+        self.saindo = False
+        self.setWindowTitle(NOME)
+        self.setWindowIcon(icone)
+        self.setAcceptDrops(True)
+        self.setMinimumSize(820, 600)
+        self.resize(1120, 720)
+        self.setStyleSheet(ESTILO)
+        self._montar()
+        self._bandeja(icone)
+        barra_titulo_escura(int(self.winId()))
+
+        self.motor.mudou.connect(self._sincronizar)
+        self.motor.aviso.connect(self.avisar)
+        self.miniaturas.pronta.connect(self._redesenhar)
+        self._primeira_vez()
+        self._recarregar()
+        self.lista.setFocus()
+        self.motor.atualizar()
+
+    # --- montagem -----------------------------------------------------------
+
+    def _montar(self):
+        raiz = QWidget(objectName="raiz")
+        self.setCentralWidget(raiz)
+        linha = QHBoxLayout(raiz)
+        linha.setContentsMargins(0, 0, 0, 0)
+        linha.setSpacing(0)
+
+        esquerda = QVBoxLayout()
+        esquerda.setContentsMargins(24, 22, 12, 12)
+        esquerda.setSpacing(12)
+        topo = QHBoxLayout()
+        topo.addWidget(rotulo("Meus wallpapers", "titulo"))
+        topo.addStretch()
+        adicionar = QPushButton("Adicionar vídeos", objectName="principal")
+        adicionar.setCursor(Qt.PointingHandCursor)
+        adicionar.clicked.connect(self.escolher_arquivos)
+        topo.addWidget(adicionar)
+        topo.addSpacing(12)
+        esquerda.addLayout(topo)
+
+        self.aviso = rotulo("", "aviso", True)
+        self.aviso.hide()
+        self.some_aviso = QTimer(self, singleShot=True, interval=7000)
+        self.some_aviso.timeout.connect(self.aviso.hide)
+        esquerda.addWidget(self.aviso)
+
+        self.lista = Biblioteca()
+        self.lista.setItemDelegate(DesenhoCartao(self))
+        self.lista.itemClicked.connect(self._aplicar_item)
+        self.lista.customContextMenuRequested.connect(self._menu_cartao)
+        self.lista.installEventFilter(self)
+        vazio = rotulo("Arraste vídeos ou GIFs para cá,\nou clique em “Adicionar vídeos”.",
+                       "apagado")
+        vazio.setAlignment(Qt.AlignCenter)
+        self.pilha = QStackedWidget()
+        self.pilha.addWidget(self.lista)
+        self.pilha.addWidget(vazio)
+        esquerda.addWidget(self.pilha, 1)
+        esquerda.addWidget(rotulo("Clique para aplicar. Botão direito para mais opções.",
+                                  "apagado"))
+        linha.addLayout(esquerda, 1)
+
+        lateral = QFrame(objectName="lateral")
+        lateral.setFixedWidth(310)
+        lado = QVBoxLayout(lateral)
+        lado.setContentsMargins(20, 24, 20, 18)
+        lado.setSpacing(8)
+        lado.addWidget(rotulo("Na sua área de trabalho", "secao"))
+        self.mapa = MapaTelas(self.motor, self.miniaturas)
+        self.mapa.escolheu.connect(self._sincronizar)
+        lado.addWidget(self.mapa)
+        self.onde = rotulo("", "apagado", True)
+        lado.addWidget(self.onde)
+        botoes = QHBoxLayout()
+        self.b_pausa = QPushButton("Pausar")
+        self.b_pausa.clicked.connect(self.motor.alternar_pausa)
+        self.b_parar = QPushButton("Remover")
+        self.b_parar.setToolTip("Tira o wallpaper animado e volta ao seu papel de parede normal")
+        self.b_parar.clicked.connect(lambda: self.motor.parar(self.mapa.escolhido))
+        botoes.addWidget(self.b_pausa)
+        botoes.addWidget(self.b_parar)
+        lado.addLayout(botoes)
+        lado.addSpacing(14)
+
+        self.t_volume = rotulo("")
+        volume = QSlider(Qt.Horizontal, minimum=0, maximum=100, value=self.config["volume"])
+        volume.valueChanged.connect(self._mudar_volume)
+        lado.addWidget(self.t_volume)
+        lado.addWidget(volume)
+        self._texto_volume()
+        lado.addSpacing(10)
+
+        lado.addWidget(rotulo("Encaixe na tela"))
+        ajuste = Seletor()
+        for texto, valor in (("Preencher a tela", "preencher"),
+                             ("Mostrar o vídeo inteiro", "inteiro"),
+                             ("Esticar", "esticar")):
+            ajuste.addItem(texto, valor)
+        ajuste.setCurrentIndex(max(0, ajuste.findData(self.config["ajuste"])))
+        ajuste.currentIndexChanged.connect(
+            lambda i: (self.config.__setitem__("ajuste", ajuste.itemData(i)),
+                       self.motor.definir_ajuste()))
+        lado.addWidget(ajuste)
+        lado.addSpacing(10)
+
+        inicio = Chave("Iniciar com o Windows")
+        inicio.setChecked(inicio_automatico())
+        inicio.toggled.connect(self._mudar_inicio)
+        lado.addWidget(inicio)
+        pausar = Chave("Pausar em jogos e tela cheia")
+        pausar.setToolTip("Não gasta placa de vídeo enquanto o fundo não está aparecendo")
+        pausar.setChecked(self.config["pausar_coberto"])
+        pausar.toggled.connect(lambda v: self.config.__setitem__("pausar_coberto", v))
+        lado.addWidget(pausar)
+        lado.addStretch()
+        linha.addWidget(lateral)
+
+    def _bandeja(self, icone):
+        self.bandeja = QSystemTrayIcon(icone, self)
+        self.bandeja.setToolTip(NOME)
+        menu = QMenu(self)
+        menu.addAction("Abrir", self.mostrar)
+        self.a_pausa = menu.addAction("Pausar", self.motor.alternar_pausa)
+        menu.addSeparator()
+        menu.addAction("Sair", self.sair)
+        self.bandeja.setContextMenu(menu)
+        self.bandeja.activated.connect(
+            lambda r: self.mostrar() if r in (QSystemTrayIcon.Trigger,
+                                              QSystemTrayIcon.DoubleClick) else None)
+        self.bandeja.show()
+
+    def _primeira_vez(self):
+        pasta = pasta_programa() / "exemplos"
+        atual = os.path.normpath(str(pasta / "Aurora.mp4"))
+        if self.config["exemplo_adicionado"]:
+            # Versão nova em outra pasta: troca o exemplo antigo pelo daqui.
+            def trocar(c):
+                antigo = Path(c)
+                return atual if (antigo.name, antigo.parent.name) == ("Aurora.mp4", "exemplos") else c
+
+            def sumiu(c):
+                return trocar(c) == atual and not os.path.isfile(c)
+
+            if os.path.isfile(atual):
+                self.config["biblioteca"] = list(dict.fromkeys(map(trocar, self.config["biblioteca"])))
+                self.config["telas"] = {t: trocar(c) for t, c in self.config["telas"].items()}
+            else:  # rodando sem a pasta de exemplos
+                self.config["biblioteca"] = [c for c in self.config["biblioteca"] if not sumiu(c)]
+                self.config["telas"] = {t: c for t, c in self.config["telas"].items()
+                                        if not sumiu(c)}
+            return
+        if pasta.is_dir():
+            self._incluir(sorted(pasta.iterdir()))
+        self.config["exemplo_adicionado"] = True
+
+    # --- biblioteca ---------------------------------------------------------
+
+    def _incluir(self, caminhos):
+        """Adiciona arquivos (ou pastas) e devolve quantos entraram."""
+        novos = []
+        for caminho in map(Path, caminhos):
+            candidatos = sorted(caminho.iterdir()) if caminho.is_dir() else [caminho]
+            for arquivo in candidatos:
+                texto = os.path.normpath(str(arquivo.absolute()))
+                if (arquivo.is_file() and arquivo.suffix.lower() in EXTENSOES
+                        and texto not in self.config["biblioteca"] and texto not in novos):
+                    novos.append(texto)
+        if novos:
+            self.config["biblioteca"] = novos + self.config["biblioteca"]
+        return len(novos)
+
+    def adicionar(self, caminhos):
+        if self._incluir(caminhos):
+            self._recarregar()
+        else:
+            self.avisar("Nada novo para adicionar. Aceito MP4, WEBM, MKV, MOV, AVI, WMV e GIF.")
+
+    def escolher_arquivos(self):
+        filtro = "Vídeos e GIFs (" + " ".join(f"*{e}" for e in sorted(EXTENSOES)) + ")"
+        inicial = QStandardPaths.writableLocation(QStandardPaths.MoviesLocation)
+        arquivos, _ = QFileDialog.getOpenFileNames(self, "Escolha os wallpapers", inicial, filtro)
+        if arquivos:
+            self.adicionar(arquivos)
+
+    def _recarregar(self):
+        """Mostra só o que existe. Um vídeo sumido continua anotado e volta a
+        aparecer se o arquivo voltar (um HD externo desligado, por exemplo)."""
+        self.lista.clear()
+        for caminho in filter(os.path.isfile, self.config["biblioteca"]):
+            item = QListWidgetItem()
+            item.setData(Qt.UserRole, caminho)
+            item.setData(Qt.AccessibleTextRole, Path(caminho).stem)
+            item.setToolTip(caminho)
+            self.lista.addItem(item)
+        self.pilha.setCurrentIndex(0 if self.lista.count() else 1)
+
+    def em_uso(self):
+        telas = self.config["telas"]
+        return {telas.get(m.id) for m in self.motor.monitores}
+
+    def _aplicar_item(self, item):
+        caminho = item.data(Qt.UserRole)
+        if os.path.isfile(caminho):
+            self.motor.aplicar(caminho, self.mapa.escolhido)
+        else:
+            self.avisar("Esse arquivo foi movido ou apagado. Adicione de novo pela pasta nova.")
+            QTimer.singleShot(0, self._recarregar)
+
+    def _menu_cartao(self, ponto):
+        item = self.lista.itemAt(ponto)
+        if not item:
+            return
+        caminho = item.data(Qt.UserRole)
+        menu = QMenu(self)
+        menu.addAction("Aplicar em todas as telas",
+                       lambda: os.path.isfile(caminho) and self.motor.aplicar(caminho))
+        if len(self.motor.monitores) > 1:
+            for i, monitor in enumerate(self.motor.monitores, 1):
+                menu.addAction(f"Aplicar na tela {i}",
+                               lambda _=False, m=monitor.id: os.path.isfile(caminho)
+                               and self.motor.aplicar(caminho, m))
+        menu.addSeparator()
+        if EH_WINDOWS:
+            menu.addAction("Mostrar na pasta",
+                           lambda: subprocess.Popen(f'explorer /select,"{caminho}"'))
+        menu.addAction("Tirar da biblioteca", lambda: self._tirar(caminho))
+        menu.exec(self.lista.mapToGlobal(ponto))
+
+    def _tirar(self, caminho):
+        """Só sai da lista; o arquivo do usuário nunca é apagado."""
+        self.config["biblioteca"] = [c for c in self.config["biblioteca"] if c != caminho]
+        for tela, atual in list(self.config["telas"].items()):
+            if atual == caminho:
+                self.motor.parar(tela)
+        self._recarregar()
+
+    # --- controles ----------------------------------------------------------
+
+    def _texto_volume(self):
+        valor = self.config["volume"]
+        self.t_volume.setText(f"Volume: {valor}%" if valor else "Volume: mudo")
+
+    def _mudar_volume(self, valor):
+        self.config["volume"] = valor
+        self._texto_volume()
+        self.motor.definir_volume()
+
+    def _mudar_inicio(self, ligar):
+        try:
+            definir_inicio_automatico(ligar)
+        except OSError as erro:
+            self.avisar(f"O Windows não deixou mudar a inicialização: {erro}")
+
+    def _sincronizar(self):
+        ids = [m.id for m in self.motor.monitores]
+        if self.mapa.escolhido not in ids:
+            self.mapa.escolhido = None
+        if len(ids) < 2:
+            atual = self.config["telas"].get(ids[0]) if ids else None
+            self.onde.setText(Path(atual).stem if atual else "Escolha um wallpaper ao lado.")
+        elif self.mapa.escolhido is None:
+            self.onde.setText("Aplicando em todas as telas. Clique em uma para escolher só ela.")
+        else:
+            self.onde.setText(f"Aplicando só na tela {ids.index(self.mapa.escolhido) + 1}. "
+                              "Clique nela de novo para voltar a todas.")
+        tem = bool(self.motor.janelas)
+        texto = "Continuar" if self.motor.pausado else "Pausar"
+        self.b_pausa.setText(texto)
+        self.a_pausa.setText(texto)
+        self.b_pausa.setEnabled(tem)
+        self.a_pausa.setEnabled(tem)
+        self.b_parar.setEnabled(tem)
+        self._redesenhar()
+
+    def _redesenhar(self, *_):
+        self.mapa.update()
+        self.lista.viewport().update()
+
+    def avisar(self, texto):
+        self.aviso.setText(texto)
+        self.aviso.show()
+        self.some_aviso.start()
+
+    # --- janela -------------------------------------------------------------
+
+    def eventFilter(self, objeto, evento):
+        if objeto is self.lista and evento.type() == QEvent.KeyPress:
+            item = self.lista.currentItem()
+            if item and evento.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+                self._aplicar_item(item)
+                return True
+            if item and evento.key() == Qt.Key_Delete:
+                self._tirar(item.data(Qt.UserRole))
+                return True
+        return super().eventFilter(objeto, evento)
+
+    def dragEnterEvent(self, evento):
+        if evento.mimeData().hasUrls():
+            evento.acceptProposedAction()
+
+    def dropEvent(self, evento):
+        self.adicionar([u.toLocalFile() for u in evento.mimeData().urls() if u.isLocalFile()])
+
+    def mostrar(self):
+        if not self.isVisible():
+            self._recarregar()
+        self.setWindowState(self.windowState() & ~Qt.WindowMinimized)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def closeEvent(self, evento):
+        if self.saindo or not QSystemTrayIcon.isSystemTrayAvailable():
+            evento.accept()
+            if not self.saindo:
+                self.sair()
+            return
+        evento.ignore()
+        self.hide()
+        if not self.config["avisou_bandeja"]:
+            self.config["avisou_bandeja"] = True
+            self.bandeja.showMessage(NOME, "O wallpaper continua rodando. Para abrir ou sair, "
+                                           "use o ícone perto do relógio.",
+                                     QSystemTrayIcon.Information, 6000)
+
+    def sair(self):
+        if self.saindo:
+            return
+        self.saindo = True
+        self.bandeja.hide()
+        self.motor.encerrar()
+        QApplication.quit()
+
+
+def main():
+    if EH_WINDOWS:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(ID_APP)
+    app = QApplication(sys.argv)
+    app.setApplicationName(NOME)
+    app.setQuitOnLastWindowClosed(False)
+    app.setStyle("Fusion")
+
+    # Se já estiver aberto, só traz a janela existente para a frente.
+    chamada = QLocalSocket()
+    chamada.connectToServer(ID_APP)
+    if chamada.waitForConnected(300):
+        if EH_WINDOWS:  # deixa a outra janela vir para a frente
+            ctypes.windll.user32.AllowSetForegroundWindow(-1)
+        chamada.write(b"abrir")
+        chamada.waitForBytesWritten(300)
+        return 0
+    QLocalServer.removeServer(ID_APP)
+    servidor = QLocalServer()
+    servidor.setSocketOptions(QLocalServer.UserAccessOption)
+    servidor.listen(ID_APP)
+
+    janela = JanelaPrincipal(Config(), criar_icone())
+    servidor.newConnection.connect(
+        lambda: (servidor.nextPendingConnection().deleteLater(), janela.mostrar()))
+    app.commitDataRequest.connect(lambda _g: janela.motor.encerrar())
+    if "--oculto" not in sys.argv:
+        janela.mostrar()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
